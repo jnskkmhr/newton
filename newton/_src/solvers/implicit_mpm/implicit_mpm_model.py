@@ -88,7 +88,8 @@ def _merge_meshes(
 def _get_shape_mesh(model: newton.Model, shape_id: int, geo_type: newton.GeoType, geo_scale: wp.vec3) -> newton.Mesh:
     """Get a shape mesh from a model."""
 
-    if geo_type == newton.GeoType.MESH:
+    if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
+        # A convex hull collides by the triangles of its source mesh, exactly like the same shape typed as a mesh.
         src_mesh = model.shape_source[shape_id]
         vertices = src_mesh.vertices * np.array(geo_scale)
         indices = src_mesh.indices
