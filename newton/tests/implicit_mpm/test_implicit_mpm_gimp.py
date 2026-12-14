@@ -89,8 +89,7 @@ def test_gimp_overlap_quadrature(test, device):
             shift = 0.5 if grid_type == "sparse" else 0.0
             position = np.array((0.9, 0.4, 0.4)) - shift
             solver, state = _make_solver(device, grid_type=grid_type, positions=(position, position))
-            # A coincident inactive domain must not double either quadrature
-            # measure or point-based strain/contact basis support.
+            # A coincident inactive domain must not double the quadrature measure.
             flags = solver._mpm_model.particle_flags.numpy()
             flags[1] = 0
             solver._mpm_model.particle_flags.assign(flags)
