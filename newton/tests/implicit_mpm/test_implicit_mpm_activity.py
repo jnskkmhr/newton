@@ -542,7 +542,7 @@ def test_collider_wake_covers_the_contact_gap(test, device):
     solver.check_sparse_grid_rebuild_status()
 
 
-def test_material_change_retains_velocity_partition(test, device):
+def test_material_change_refreshes_captured_step(test, device):
     """Refresh material and eligibility used by an already captured adaptive step."""
     _require_capture(test, device)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -692,7 +692,7 @@ for function in (
     test_captured_sleep_support_and_dirty_wake,
     test_working_set_equivalence,
     test_captured_overflow_reset,
-    test_material_change_retains_velocity_partition,
+    test_material_change_refreshes_captured_step,
     test_collider_wake_covers_the_contact_gap,
 ):
     add_function_test(
