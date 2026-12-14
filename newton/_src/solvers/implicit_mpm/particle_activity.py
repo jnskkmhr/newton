@@ -433,6 +433,8 @@ def _collider_wake_bounds(
     mesh_bsphere_radius: wp.array[float],
     mesh_bsphere_center: wp.array[wp.vec3],
     wake_margin: float,
+    contact_gap: float,
+    max_particle_radius: wp.array[float],
     lookahead_time: float,
     dt: float,
     patch_size: float,
@@ -500,7 +502,10 @@ def _collider_wake_bounds(
         wake_margin
         + mesh_vertex_speed[c] * wp.max(dt, lookahead_time)
         + wp.max(0.0, collider.collider_max_thickness[c])
+        + contact_gap
     )
+    if max_particle_radius:
+        padding += max_particle_radius[0]
     swept_aabb_lower -= wp.vec3(padding)
     swept_aabb_upper += wp.vec3(padding)
     wake_aabb_lower[c] = swept_aabb_lower
@@ -968,8 +973,25 @@ class ParticleActivity:
                 device=self.model.device,
             )
 
-    def update(self, state, dt, collider, body_q_prev, separate_worlds, *, collider_velocity_mode="forward"):
-        """Classify current patches without changing caller-owned model arrays."""
+    def update(
+        self,
+        state,
+        dt,
+        collider,
+        body_q_prev,
+        separate_worlds,
+        *,
+        collider_velocity_mode="forward",
+        contact_gap=0.0,
+        max_particle_radius=None,
+    ):
+        """Classify current patches without changing caller-owned model arrays.
+
+        Particle (``pic``) collider bases create a contact once a particle's surface is within
+        ``contact_gap`` [m] of a collider. Moving colliders wake the patches within that gap and
+        ``max_particle_radius``, the largest particle radius [m] on the device, so that no such
+        particle stays asleep. Grid collider bases leave both unset.
+        """
         table = self.table
         table.positions = state.particle_q
         table.worlds = self.model.particle_world if separate_worlds else None
@@ -1078,6 +1100,8 @@ class ParticleActivity:
                 self.mesh_bsphere_radius,
                 self.mesh_bsphere_center,
                 self.collider_margin,
+                contact_gap,
+                max_particle_radius,
                 self.collider_lookahead,
                 dt,
                 self.patch_size,

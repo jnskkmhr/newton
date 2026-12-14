@@ -2449,7 +2449,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 for filtered stress changes to wake a patch [1/s]. Does not
                 suppress velocity, affine motion, force, or non-finite wake requests.
             sleep_time: Continuous quiet time before a patch can sleep [s].
-            collider_margin: Additional collider wake distance [m]. Defaults
+            collider_margin: Additional collider wake distance [m], on top of the
+                distance at which the collider creates contacts. Defaults
                 to two voxels. Unmoving colliders allow material to sleep.
             collider_lookahead: Collider and particle motion prediction interval [s].
                 Collider sweeps always cover at least the current substep.
@@ -3250,6 +3251,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     last_step_data.body_q_prev,
                     self._separate_worlds,
                     collider_velocity_mode=self.collider_velocity_mode,
+                    contact_gap=self._collider_contact_gap,
+                    max_particle_radius=self._contact_max_particle_radius(),
                 )
         # Overlap history belongs to the state it was produced for, or the
         # last reset state; fresh history is already invalid.

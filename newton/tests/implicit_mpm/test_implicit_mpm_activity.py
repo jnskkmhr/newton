@@ -497,6 +497,51 @@ def test_captured_overflow_reset(test, device, *, grid_overflow=False):
     test.assertGreater(np.linalg.norm(state.particle_qd.numpy()[eligible]), 0.0)
 
 
+def test_collider_wake_covers_the_contact_gap(test, device):
+    """Wake a sleeping particle in the next patch that is within the particle contact gap of a moving collider."""
+    _require_capture(test, device)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    # The particle lies in the patch from 0.1 to 0.2 m. The sphere's surface ends at 0.095 m, in the patch before
+    # it, and 0.01 m from the particle's surface: inside the gap at which a particle contact is created.
+    builder.add_particle(pos=(0.115, 0.05, 0.05), vel=(0.0, 0.0, 0.0), mass=0.01, radius=0.01)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.07, 0.05, 0.05), wp.quat_identity()), is_kinematic=True)
+    builder.add_shape_sphere(body, radius=0.025, cfg=builder.ShapeConfig(density=0.0))
+    model = builder.finalize(device=device)
+    solver = SolverImplicitMPM(
+        model,
+        SolverImplicitMPM.Config(
+            grid_type="sparse",
+            voxel_size=0.05,
+            max_active_cell_count=128,
+            velocity_basis="Q1",
+            strain_basis="P0",
+            collider_basis="pic8",
+            max_iterations=5,
+            warmstart_mode="none",
+            reuse_grid_topology=True,
+        ),
+    )
+    solver.set_particle_sleeping(
+        patch_size=0.1,
+        sleep_time=0.02,
+        collider_margin=0.0,
+        collider_lookahead=0.0,
+        velocity_threshold=0.1,
+        strain_threshold=1.0e6,
+        stress_threshold=1.0e6,
+    )
+    state = model.state()
+    for _ in range(10):
+        solver.step(state, state, None, None, 0.005)
+    test.assertEqual(int(solver.particle_activity.numpy()[0]), 0)
+    # the collider starts to move away from the particle
+    state.body_qd.assign([wp.spatial_vector(-0.001, 0.0, 0.0, 0.0, 0.0, 0.0)])
+    solver.step(state, state, None, None, 0.005)
+    test.assertEqual(int(solver.particle_activity.numpy()[0]), 2)
+    solver.check_sparse_grid_rebuild_status()
+
+
 def test_material_change_retains_velocity_partition(test, device):
     """Refresh material and eligibility used by an already captured adaptive step."""
     _require_capture(test, device)
@@ -648,6 +693,7 @@ for function in (
     test_working_set_equivalence,
     test_captured_overflow_reset,
     test_material_change_retains_velocity_partition,
+    test_collider_wake_covers_the_contact_gap,
 ):
     add_function_test(
         TestImplicitMPMActivity,
