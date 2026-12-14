@@ -11,6 +11,15 @@ from .rasterized_collisions import Collider
 
 _MAX_SWEEP_CELLS = wp.constant(4096)
 
+_WAKE_NONE = wp.constant(0)
+"""The collider is not moving and wakes nothing."""
+_WAKE_BOX_CELLS = wp.constant(1)
+"""Visit the patch cells inside the collider's wake region."""
+_WAKE_OCCUPIED_IN_BOX = wp.constant(2)
+"""Visit the occupied patches and wake those that overlap the wake region."""
+_WAKE_ALL_OCCUPIED = wp.constant(3)
+"""Wake every occupied patch."""
+
 
 @wp.struct
 class _PatchTable:
@@ -219,7 +228,7 @@ def _request_particles(
     stress_threshold: float,
     stress_filter_time: float,
     stress_min_strain_rate: float,
-    lookahead: float,
+    lookahead_time: float,
     travel_padding: float,
     min_moving_particles: int,
     spill_velocity_threshold: float,
@@ -257,7 +266,7 @@ def _request_particles(
             wp.atomic_max(table.urgent, slot, 1)
             quiet_time[i] = 0.0
             if speed > 1.0e-12 or not wp.isfinite(speed):
-                displacement = velocity * (wp.max(dt, lookahead) + travel_padding / speed)
+                displacement = velocity * (wp.max(dt, lookahead_time) + travel_padding / speed)
                 _request_swept_patches(table, i, displacement)
         return
     raw_stress = stresses[i]
@@ -311,10 +320,10 @@ def _request_particles(
         if speed > 1.0e-12 or not wp.isfinite(speed):
             # Anticipate transport into sleeping material without waking an
             # isotropic ring around stationary affine motion or applied forces.
-            displacement = velocity * (wp.max(planning_dt[0], lookahead) + travel_padding / speed)
+            displacement = velocity * (wp.max(planning_dt[0], lookahead_time) + travel_padding / speed)
             if not wp.isfinite(wp.length_sq(displacement)) and (forced or speed > spill_velocity_threshold):
                 # Retain urgent per-tick transport if the longer planning sweep overflows.
-                displacement = velocity * (wp.max(dt, lookahead) + travel_padding / speed)
+                displacement = velocity * (wp.max(dt, lookahead_time) + travel_padding / speed)
             _request_swept_patches(table, i, displacement)
     elif moving:
         count = wp.atomic_add(table.motion_counts, slot, 1)
@@ -341,7 +350,7 @@ def _request_motion_transport(
     planning_dt: wp.array[float],
     velocities: wp.array[wp.vec3],
     min_moving_particles: int,
-    lookahead: float,
+    lookahead_time: float,
     travel_padding: float,
 ):
     if planning_due[0] == 0:
@@ -352,7 +361,7 @@ def _request_motion_transport(
         return
     speed = wp.length(velocities[i])
     if speed > 1.0e-12 or not wp.isfinite(speed):
-        displacement = velocities[i] * (wp.max(planning_dt[0], lookahead) + travel_padding / speed)
+        displacement = velocities[i] * (wp.max(planning_dt[0], lookahead_time) + travel_padding / speed)
         _request_swept_patches(table, i, displacement)
 
 
@@ -364,24 +373,26 @@ def _mesh_bounds(
     dt: float,
     collider_index: int,
     collider: Collider,
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
-    speed: wp.array[float],
-    radius: wp.array[float],
+    mesh_aabb_lower: wp.array[wp.vec3],
+    mesh_aabb_upper: wp.array[wp.vec3],
+    mesh_vertex_speed: wp.array[float],
+    mesh_bsphere_radius: wp.array[float],
 ):
     i = wp.tid()
     point = points[i]
     previous_point = previous_points[i]
-    wp.atomic_min(lower, collider_index, point)
-    wp.atomic_max(upper, collider_index, point)
+    wp.atomic_min(mesh_aabb_lower, collider_index, point)
+    wp.atomic_max(mesh_aabb_upper, collider_index, point)
     if velocities:
-        wp.atomic_max(speed, collider_index, wp.length(velocities[i]))
+        wp.atomic_max(mesh_vertex_speed, collider_index, wp.length(velocities[i]))
     if dt > 0.0:
-        wp.atomic_max(speed, collider_index, wp.length(point - previous_point) / dt)
+        wp.atomic_max(mesh_vertex_speed, collider_index, wp.length(point - previous_point) / dt)
     body = collider.collider_body_index[collider_index]
     if body >= 0:
         com = collider.body_com[body]
-        wp.atomic_max(radius, collider_index, wp.max(wp.length(point - com), wp.length(previous_point - com)))
+        wp.atomic_max(
+            mesh_bsphere_radius, collider_index, wp.max(wp.length(point - com), wp.length(previous_point - com))
+        )
     previous_points[i] = point
 
 
@@ -390,22 +401,22 @@ def _reset_mesh_bounds(
     mutable_meshes: wp.array[int],
     initialize: bool,
     collider: Collider,
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
-    speed: wp.array[float],
-    radius: wp.array[float],
-    radius_com: wp.array[wp.vec3],
+    mesh_aabb_lower: wp.array[wp.vec3],
+    mesh_aabb_upper: wp.array[wp.vec3],
+    mesh_vertex_speed: wp.array[float],
+    mesh_bsphere_radius: wp.array[float],
+    mesh_bsphere_center: wp.array[wp.vec3],
 ):
     c = wp.tid()
-    speed[c] = 0.0
+    mesh_vertex_speed[c] = 0.0
     if initialize or mutable_meshes[c] != 0:
-        lower[c] = wp.vec3(wp.inf)
-        upper[c] = wp.vec3(-wp.inf)
-        radius[c] = 0.0
-        radius_com[c] = wp.vec3(0.0)
+        mesh_aabb_lower[c] = wp.vec3(wp.inf)
+        mesh_aabb_upper[c] = wp.vec3(-wp.inf)
+        mesh_bsphere_radius[c] = 0.0
+        mesh_bsphere_center[c] = wp.vec3(0.0)
         body = collider.collider_body_index[c]
         if body >= 0:
-            radius_com[c] = collider.body_com[body]
+            mesh_bsphere_center[c] = collider.body_com[body]
 
 
 @wp.kernel(enable_backward=False)
@@ -414,32 +425,38 @@ def _collider_wake_bounds(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_q_prev: wp.array[wp.transform],
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
-    previous_lower: wp.array[wp.vec3],
-    previous_upper: wp.array[wp.vec3],
-    mesh_speed: wp.array[float],
-    mesh_radius: wp.array[float],
-    mesh_radius_com: wp.array[wp.vec3],
-    margin: float,
-    lookahead: float,
+    mesh_aabb_lower: wp.array[wp.vec3],
+    mesh_aabb_upper: wp.array[wp.vec3],
+    previous_mesh_aabb_lower: wp.array[wp.vec3],
+    previous_mesh_aabb_upper: wp.array[wp.vec3],
+    mesh_vertex_speed: wp.array[float],
+    mesh_bsphere_radius: wp.array[float],
+    mesh_bsphere_center: wp.array[wp.vec3],
+    wake_margin: float,
+    lookahead_time: float,
     dt: float,
     patch_size: float,
     world_count: int,
     separate_worlds: bool,
-    wake_lower: wp.array[wp.vec3],
-    wake_upper: wp.array[wp.vec3],
+    wake_aabb_lower: wp.array[wp.vec3],
+    wake_aabb_upper: wp.array[wp.vec3],
     wake_mode: wp.array[int],
     fallback_count: wp.array[int],
 ):
+    """Compute the wake region of each moving collider.
+
+    The region is an axis-aligned box in world coordinates that contains the collider's path from its
+    previous pose, through its current pose, to the pose predicted ``lookahead_time`` ahead, plus padding.
+    The kernels that follow wake the sleeping patches that overlap it.
+    """
     c = wp.tid()
-    wake_mode[c] = 0
-    if not wp.isfinite(wp.length_sq(upper[c] - lower[c])):
+    wake_mode[c] = _WAKE_NONE
+    if not wp.isfinite(wp.length_sq(mesh_aabb_upper[c] - mesh_aabb_lower[c])):
         return
-    swept_lower = wp.min(lower[c], previous_lower[c])
-    swept_upper = wp.max(upper[c], previous_upper[c])
-    moving = mesh_speed[c] > 1.0e-7 or wp.length(lower[c] - previous_lower[c]) > 1.0e-7
-    moving = moving or wp.length(upper[c] - previous_upper[c]) > 1.0e-7
+    swept_aabb_lower = wp.min(mesh_aabb_lower[c], previous_mesh_aabb_lower[c])
+    swept_aabb_upper = wp.max(mesh_aabb_upper[c], previous_mesh_aabb_upper[c])
+    moving = mesh_vertex_speed[c] > 1.0e-7 or wp.length(mesh_aabb_lower[c] - previous_mesh_aabb_lower[c]) > 1.0e-7
+    moving = moving or wp.length(mesh_aabb_upper[c] - previous_mesh_aabb_upper[c]) > 1.0e-7
     velocity = wp.vec3(0.0)
     body = collider.collider_body_index[c]
     if body >= 0:
@@ -462,32 +479,36 @@ def _collider_wake_bounds(
                 velocity = prescribed_velocity
                 moving = True
             moving = moving or wp.length(wp.spatial_bottom(body_qd[body])) > 1.0e-7
-        predicted_center = center + wp.max(dt, lookahead) * velocity
+        predicted_center = center + wp.max(dt, lookahead_time) * velocity
         if not wp.isfinite(wp.length_sq(center) + wp.length_sq(previous_center) + wp.length_sq(predicted_center)):
             # Nonfinite transforms conservatively wake every occupied patch.
-            wake_mode[c] = 3
+            wake_mode[c] = _WAKE_ALL_OCCUPIED
             wp.atomic_add(fallback_count, 0, 1)
             return
         # Changing mass properties may move the COM without rebuilding the
         # rigid mesh. Keep the cached enclosing radius valid about that COM.
-        radius = mesh_radius[c] + wp.length(com - mesh_radius_com[c])
+        radius = mesh_bsphere_radius[c] + wp.length(com - mesh_bsphere_center[c])
         if not wp.isfinite(radius):
-            wake_mode[c] = 3
+            wake_mode[c] = _WAKE_ALL_OCCUPIED
             wp.atomic_add(fallback_count, 0, 1)
             return
-        swept_lower = wp.min(wp.min(center, previous_center), predicted_center) - wp.vec3(radius)
-        swept_upper = wp.max(wp.max(center, previous_center), predicted_center) + wp.vec3(radius)
+        swept_aabb_lower = wp.min(wp.min(center, previous_center), predicted_center) - wp.vec3(radius)
+        swept_aabb_upper = wp.max(wp.max(center, previous_center), predicted_center) + wp.vec3(radius)
     if not moving:
         return
-    padding = margin + mesh_speed[c] * wp.max(dt, lookahead) + wp.max(0.0, collider.collider_max_thickness[c])
-    swept_lower -= wp.vec3(padding)
-    swept_upper += wp.vec3(padding)
-    wake_lower[c] = swept_lower
-    wake_upper[c] = swept_upper
+    padding = (
+        wake_margin
+        + mesh_vertex_speed[c] * wp.max(dt, lookahead_time)
+        + wp.max(0.0, collider.collider_max_thickness[c])
+    )
+    swept_aabb_lower -= wp.vec3(padding)
+    swept_aabb_upper += wp.vec3(padding)
+    wake_aabb_lower[c] = swept_aabb_lower
+    wake_aabb_upper[c] = swept_aabb_upper
     # Bound the total 3D hash probes, including shared colliders in many worlds.
     # Large sweeps use the occupied-patch fallback instead of traversing empty space.
-    lo = swept_lower / patch_size
-    hi = swept_upper / patch_size
+    lo = swept_aabb_lower / patch_size
+    hi = swept_aabb_upper / patch_size
     span = wp.vec3(
         wp.floor(hi[0]) - wp.floor(lo[0]) + 2.0,
         wp.floor(hi[1]) - wp.floor(lo[1]) + 2.0,
@@ -500,7 +521,7 @@ def _collider_wake_bounds(
     bounded = bounded and wp.max(wp.max(wp.abs(lo[0]), wp.abs(lo[1])), wp.abs(lo[2])) < 1.0e9
     bounded = bounded and wp.max(wp.max(wp.abs(hi[0]), wp.abs(hi[1])), wp.abs(hi[2])) < 1.0e9
     bounded = bounded and span[0] * span[1] * span[2] * float(worlds) <= 4096.0
-    wake_mode[c] = wp.where(bounded, 1, 2)
+    wake_mode[c] = wp.where(bounded, _WAKE_BOX_CELLS, _WAKE_OCCUPIED_IN_BOX)
     if not bounded:
         wp.atomic_add(fallback_count, 0, 1)
 
@@ -522,25 +543,27 @@ def _overlaps_patch(patch_lower: wp.vec3, patch_size: float, lower: wp.vec3, upp
 def _request_collider_regions(
     table: _PatchTable,
     collider: Collider,
-    wake_lower: wp.array[wp.vec3],
-    wake_upper: wp.array[wp.vec3],
+    wake_aabb_lower: wp.array[wp.vec3],
+    wake_aabb_upper: wp.array[wp.vec3],
     wake_mode: wp.array[int],
 ):
     c, world_index = wp.tid()
-    if wake_mode[c] != 1:
+    if wake_mode[c] != _WAKE_BOX_CELLS:
         return
     world = int(0)
     if table.worlds:
         world = world_index - 1
         if collider.collider_world[c] >= 0 and collider.collider_world[c] != world:
             return
-    lower = _coordinates(wake_lower[c], table.size) - wp.vec3i(1)
-    upper = _coordinates(wake_upper[c], table.size)
+    lower = _coordinates(wake_aabb_lower[c], table.size) - wp.vec3i(1)
+    upper = _coordinates(wake_aabb_upper[c], table.size)
     for x in range(lower[0], upper[0] + 1):
         for y in range(lower[1], upper[1] + 1):
             for z in range(lower[2], upper[2] + 1):
                 coordinates = wp.vec3i(x, y, z)
-                if _overlaps_patch(wp.vec3(coordinates) * table.size, table.size, wake_lower[c], wake_upper[c]):
+                if _overlaps_patch(
+                    wp.vec3(coordinates) * table.size, table.size, wake_aabb_lower[c], wake_aabb_upper[c]
+                ):
                     slot = _find_patch(table, coordinates, world)
                     if slot >= 0:
                         wp.atomic_max(table.requested, slot, 1)
@@ -551,8 +574,8 @@ def _request_collider_regions(
 def _request_colliders_fallback(
     table: _PatchTable,
     collider: Collider,
-    wake_lower: wp.array[wp.vec3],
-    wake_upper: wp.array[wp.vec3],
+    wake_aabb_lower: wp.array[wp.vec3],
+    wake_aabb_upper: wp.array[wp.vec3],
     wake_mode: wp.array[int],
     fallback_count: wp.array[int],
 ):
@@ -564,11 +587,13 @@ def _request_colliders_fallback(
         return
     patch_lower = wp.vec3(_patch_coordinates(table, i)) * table.size
     for c in range(collider.collider_mesh.shape[0]):
-        if wake_mode[c] < 2:
+        if wake_mode[c] == _WAKE_NONE or wake_mode[c] == _WAKE_BOX_CELLS:
             continue
         if table.worlds and collider.collider_world[c] >= 0 and collider.collider_world[c] != table.worlds[i]:
             continue
-        if wake_mode[c] == 3 or _overlaps_patch(patch_lower, table.size, wake_lower[c], wake_upper[c]):
+        if wake_mode[c] == _WAKE_ALL_OCCUPIED or _overlaps_patch(
+            patch_lower, table.size, wake_aabb_lower[c], wake_aabb_upper[c]
+        ):
             wp.atomic_max(table.requested, slot, 1)
             wp.atomic_max(table.urgent, slot, 1)
             return
@@ -790,13 +815,13 @@ class ParticleActivity:
         self.refresh_particles()
         count = mpm_model.collider.collider_mesh.shape[0]
         device = self.model.device
-        self.lower = wp.empty(count, dtype=wp.vec3, device=device)
-        self.upper = wp.empty(count, dtype=wp.vec3, device=device)
-        self.previous_lower = wp.empty_like(self.lower)
-        self.previous_upper = wp.empty_like(self.upper)
-        self.mesh_speed = wp.zeros(count, dtype=float, device=device)
-        self.mesh_radius = wp.zeros(count, dtype=float, device=device)
-        self.mesh_radius_com = wp.zeros(count, dtype=wp.vec3, device=device)
+        self.mesh_aabb_lower = wp.empty(count, dtype=wp.vec3, device=device)
+        self.mesh_aabb_upper = wp.empty(count, dtype=wp.vec3, device=device)
+        self.previous_mesh_aabb_lower = wp.empty_like(self.mesh_aabb_lower)
+        self.previous_mesh_aabb_upper = wp.empty_like(self.mesh_aabb_upper)
+        self.mesh_vertex_speed = wp.zeros(count, dtype=float, device=device)
+        self.mesh_bsphere_radius = wp.zeros(count, dtype=float, device=device)
+        self.mesh_bsphere_center = wp.zeros(count, dtype=wp.vec3, device=device)
         # Only model-generated meshes are immutable rigid geometry. In
         # particular, a custom mesh with zero vertex velocities may still edit
         # its points between substeps and must retain the deformation scan.
@@ -804,14 +829,14 @@ class ParticleActivity:
         self._mutable_meshes = wp.array(
             [not generated for generated in self._generated_meshes], dtype=int, device=device
         )
-        self.wake_lower = wp.empty_like(self.lower)
-        self.wake_upper = wp.empty_like(self.upper)
+        self.wake_aabb_lower = wp.empty_like(self.mesh_aabb_lower)
+        self.wake_aabb_upper = wp.empty_like(self.mesh_aabb_upper)
         self.wake_mode = wp.zeros(count, dtype=int, device=device)
         self.collider_fallback_count = wp.zeros(1, dtype=int, device=device)
         self._previous_mesh_points = [wp.clone(mesh.points) for mesh in mpm_model._collider_meshes]
         self._update_mesh_bounds(0.0, initialize=True)
-        self.previous_lower.assign(self.lower)
-        self.previous_upper.assign(self.upper)
+        self.previous_mesh_aabb_lower.assign(self.mesh_aabb_lower)
+        self.previous_mesh_aabb_upper.assign(self.mesh_aabb_upper)
 
     def refresh_particles(self):
         """Refresh the canonical masks and restart activity after particle properties change."""
@@ -909,16 +934,16 @@ class ParticleActivity:
     def _update_mesh_bounds(self, dt, initialize=False):
         wp.launch(
             _reset_mesh_bounds,
-            dim=self.lower.shape[0],
+            dim=self.mesh_aabb_lower.shape[0],
             inputs=[
                 self._mutable_meshes,
                 initialize,
                 self.mpm_model.collider,
-                self.lower,
-                self.upper,
-                self.mesh_speed,
-                self.mesh_radius,
-                self.mesh_radius_com,
+                self.mesh_aabb_lower,
+                self.mesh_aabb_upper,
+                self.mesh_vertex_speed,
+                self.mesh_bsphere_radius,
+                self.mesh_bsphere_center,
             ],
             device=self.model.device,
         )
@@ -935,10 +960,10 @@ class ParticleActivity:
                     dt,
                     index,
                     self.mpm_model.collider,
-                    self.lower,
-                    self.upper,
-                    self.mesh_speed,
-                    self.mesh_radius,
+                    self.mesh_aabb_lower,
+                    self.mesh_aabb_upper,
+                    self.mesh_vertex_speed,
+                    self.mesh_bsphere_radius,
                 ],
                 device=self.model.device,
             )
@@ -1045,21 +1070,21 @@ class ParticleActivity:
                 state.body_q,
                 state.body_qd if collider_velocity_mode == "forward" else None,
                 body_q_prev,
-                self.lower,
-                self.upper,
-                self.previous_lower,
-                self.previous_upper,
-                self.mesh_speed,
-                self.mesh_radius,
-                self.mesh_radius_com,
+                self.mesh_aabb_lower,
+                self.mesh_aabb_upper,
+                self.previous_mesh_aabb_lower,
+                self.previous_mesh_aabb_upper,
+                self.mesh_vertex_speed,
+                self.mesh_bsphere_radius,
+                self.mesh_bsphere_center,
                 self.collider_margin,
                 self.collider_lookahead,
                 dt,
                 self.patch_size,
                 self.model.world_count,
                 separate_worlds,
-                self.wake_lower,
-                self.wake_upper,
+                self.wake_aabb_lower,
+                self.wake_aabb_upper,
                 self.wake_mode,
                 self.collider_fallback_count,
             ],
@@ -1068,13 +1093,20 @@ class ParticleActivity:
         wp.launch(
             _request_collider_regions,
             dim=(collider_count, self.model.world_count + 1 if separate_worlds else 1),
-            inputs=[table, collider, self.wake_lower, self.wake_upper, self.wake_mode],
+            inputs=[table, collider, self.wake_aabb_lower, self.wake_aabb_upper, self.wake_mode],
             device=device,
         )
         wp.launch(
             _request_colliders_fallback,
             dim=count,
-            inputs=[table, collider, self.wake_lower, self.wake_upper, self.wake_mode, self.collider_fallback_count],
+            inputs=[
+                table,
+                collider,
+                self.wake_aabb_lower,
+                self.wake_aabb_upper,
+                self.wake_mode,
+                self.collider_fallback_count,
+            ],
             device=device,
         )
         wp.launch(
@@ -1109,5 +1141,5 @@ class ParticleActivity:
             ],
             device=device,
         )
-        self.previous_lower.assign(self.lower)
-        self.previous_upper.assign(self.upper)
+        self.previous_mesh_aabb_lower.assign(self.mesh_aabb_lower)
+        self.previous_mesh_aabb_upper.assign(self.mesh_aabb_upper)
